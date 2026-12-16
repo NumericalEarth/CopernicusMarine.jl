@@ -176,7 +176,7 @@ const HAS_CM_CREDENTIALS = !isempty(CM_USERNAME) && !isempty(CM_PASSWORD)
     end
 
     @testset "Zarr: _depth_range" begin
-        # Positive-down convention (timeChunked style): [0.494, 1.541, 2.646, 5.079, 10.0]
+        # Positive-down convention (geoChunked's `depth`): [0.494, 1.541, 2.646, 5.079, 10.0]
         depths_pos = Float64[0.494, 1.541, 2.646, 5.079, 10.0]
         # searchsortedlast(v, 5.0) stops before 5.079, so max depth 5.0 → indices 1:3
         @test CM.depth_range(depths_pos, 0.0, 5.0, "inside") == 1:3
@@ -185,7 +185,7 @@ const HAS_CM_CREDENTIALS = !isempty(CM_USERNAME) && !isempty(CM_PASSWORD)
         @test CM.depth_range(depths_pos, 0.0, 5.0, "outside") == 1:4
         @test CM.depth_range(depths_pos, 0.0, nothing, "outside") == 1:5
 
-        # Negative elevation convention (geoChunked): [-10.0, -5.079, -2.646, -1.541, -0.494]
+        # Negative elevation convention (timeChunked's `elevation`): [-10.0, -5.079, -2.646, -1.541, -0.494]
         # depth range [0, 5] maps to elevation range [-5, 0]
         # searchsortedfirst(v, -5.0) skips -5.079 (< -5.0), returns index 3 (-2.646)
         depths_neg = Float64[-10.0, -5.079, -2.646, -1.541, -0.494]
@@ -216,6 +216,34 @@ const HAS_CM_CREDENTIALS = !isempty(CM_USERNAME) && !isempty(CM_PASSWORD)
         @test_throws ArgumentError CM.coordinate_range(longitudes, 0.3, 1.1, "strict-inside")
     end
 
+    @testset "Zarr: chunk bytes choose the layout" begin
+        # GLORYS daily physics: the same array in both layouts
+        shape = (12381, 50, 2041, 4320)
+        geo   = CM.ZarrArrayMeta(shape, 4, (2081, 1, 16, 16),  "<i2", nothing, nothing, nothing, nothing)
+        time  = CM.ZarrArrayMeta(shape, 4, (1, 1, 512, 2048), "<i2", nothing, nothing, nothing, nothing)
+
+        # One chunk per time step, depth level and tile: lat 1:16 is one tile; lon 1:32 two geo tiles, one time tile
+        @test CM.chunk_bytes(geo,  1, 1, 1:16, 1:32) == 2 * 2081 * 16 * 16 * 2
+        @test CM.chunk_bytes(time, 1, 1, 1:16, 1:32) == 1 * 512 * 2048 * 2
+        @test CM.chunk_bytes(geo,  3, 2, 1:16, 1:32) == 6 * CM.chunk_bytes(geo, 1, 1, 1:16, 1:32)
+
+        # One day of a regional box at all depths (986 × 148, as a nested-model boundary): timeChunked
+        lat, lon = 1601:1748, 1201:2186
+        @test CM.chunk_bytes(time, 1, 50, lat, lon) < CM.chunk_bytes(geo, 1, 50, lat, lon) / 50
+
+        # Ten years at a single point: geoChunked
+        @test CM.chunk_bytes(geo, 3650, 50, 1600:1600, 1200:1200) < CM.chunk_bytes(time, 3650, 50, 1600:1600, 1200:1200)
+
+        # 3-D (time, lat, lon) variables such as zos are padded to 4-D with a leading 1
+        zos = CM.ZarrArrayMeta((1, 12381, 2041, 4320), 3, (1, 2081, 16, 16), "<i2", nothing, nothing, nothing, nothing)
+        @test CM.chunk_bytes(zos, 2, 50, 1:16, 1:16) == 2 * 2081 * 16 * 16 * 2
+
+        # A store lacking a variable is never chosen
+        store = (zmeta = Dict("metadata" => Dict{String,Any}()), time_indices = [0], depth_indices = 1:1,
+                 latitude_indices = 1:1, longitude_indices = 1:1)
+        @test CM.request_bytes(store, ["uo"]) == Inf
+    end
+
     @testset "Zarr: _time_range" begin
         epoch = DateTime(1950, 1, 1)
         # hours since 1950-01-01 for each day in Jan 2000
@@ -241,6 +269,12 @@ const HAS_CM_CREDENTIALS = !isempty(CM_USERNAME) && !isempty(CM_PASSWORD)
             @test occursin("geoChunked", url)
             @test occursin("s3.waw3-1.cloudferro.com", url)
             @test endswith(url, ".zarr")
+
+            # Both layouts, geoChunked first
+            urls = CM.zarr_urls(id)
+            @test length(urls) == 2
+            @test first(urls) == url
+            @test occursin("timeChunked", last(urls))
         end
 
         # BGC uses a different bucket (geo-018) from physics (geo-025)

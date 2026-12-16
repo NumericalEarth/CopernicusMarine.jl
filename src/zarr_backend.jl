@@ -33,11 +33,17 @@ function get_token(username::String, password::String)
 end
 
 # ─── Known Zarr URLs (avoids STAC traversal on every call) ────────────────────
-# URLs point to versioned geoChunked stores on CloudFerro S3. They may go stale
-# when CMEMS releases a new version; if so, remove the stale entry and
-# discover_zarr_url() will find the current URL via the STAC catalogue.
-# Physics datasets use geoChunked (mdl-arco-geo-025) which includes depth_chunk=0
-# (~0.5 m); timeChunked does not. BGC uses mdl-arco-geo-018.
+# URLs point to versioned stores on CloudFerro S3. They may go stale when CMEMS
+# releases a new version; if so, remove the stale entries and discover_zarr_url()
+# will find the current URLs via the STAC catalogue.
+#
+# Each dataset comes in two layouts of the same data. geoChunked chunks hold a long
+# time series of a small tile (GLORYS: 2081 days × 1 depth × 16 × 16), so they suit
+# long series over small regions; timeChunked chunks hold one time step of a large
+# area (GLORYS: 1 day × 1 depth × 512 × 2048), so they suit short periods over large
+# regions. subset_via_zarr reads from the one that needs fewer bytes. Both have all
+# depth levels: timeChunked as `elevation` (negative, deepest first), geoChunked as
+# `depth`; subset_via_zarr writes positive depth, shallowest first, either way.
 
 const KNOWN_ZARR_URLS = Dict{String,String}(
     # Physics 0.083° (bucket mdl-arco-geo-025)
@@ -58,6 +64,25 @@ const KNOWN_ZARR_URLS = Dict{String,String}(
         "https://s3.waw3-1.cloudferro.com/mdl-arco-geo-018/arco/" *
         "GLOBAL_MULTIYEAR_BGC_001_029/" *
         "cmems_mod_glo_bgc_my_0.25deg_P1M-m_202406/geoChunked.zarr",
+)
+
+const KNOWN_TIME_CHUNKED_ZARR_URLS = Dict{String,String}(
+    "cmems_mod_glo_phy_my_0.083deg_P1D-m" =>
+        "https://s3.waw3-1.cloudferro.com/mdl-arco-time-025/arco/" *
+        "GLOBAL_MULTIYEAR_PHY_001_030/" *
+        "cmems_mod_glo_phy_my_0.083deg_P1D-m_202311/timeChunked.zarr",
+    "cmems_mod_glo_phy_my_0.083deg_P1M-m" =>
+        "https://s3.waw3-1.cloudferro.com/mdl-arco-time-025/arco/" *
+        "GLOBAL_MULTIYEAR_PHY_001_030/" *
+        "cmems_mod_glo_phy_my_0.083deg_P1M-m_202311/timeChunked.zarr",
+    "cmems_mod_glo_bgc_my_0.25deg_P1D-m" =>
+        "https://s3.waw3-1.cloudferro.com/mdl-arco-time-018/arco/" *
+        "GLOBAL_MULTIYEAR_BGC_001_029/" *
+        "cmems_mod_glo_bgc_my_0.25deg_P1D-m_202406/timeChunked.zarr",
+    "cmems_mod_glo_bgc_my_0.25deg_P1M-m" =>
+        "https://s3.waw3-1.cloudferro.com/mdl-arco-time-018/arco/" *
+        "GLOBAL_MULTIYEAR_BGC_001_029/" *
+        "cmems_mod_glo_bgc_my_0.25deg_P1M-m_202406/timeChunked.zarr",
 )
 
 # ─── STAC discovery (used when dataset not in KNOWN_ZARR_URLS) ────────────────
@@ -99,20 +124,25 @@ function discover_zarr_url(dataset_id::String, variables=String[])
                 contains(asset_href, "timeChunked") && (time_url   = String(asset_href))
                 endswith(asset_href, "static.zarr") && (static_url = String(asset_href))
             end
-            # geoChunked has all depth levels (incl. ~0.5 m); prefer it
-            !isnothing(geo_url)  && return geo_url
-            !isnothing(time_url) && return time_url
+            # Both layouts hold the same data; subset_via_zarr reads from the one needing fewer bytes
+            stores = String[u for u in (geo_url, time_url) if !isnothing(u)]
+            isempty(stores) || return stores
             # Static datasets are split into parts (coords, bathy, mdt), each with its own store
-            !isnothing(static_url) && holds_variables(static_url, variables) && return static_url
+            !isnothing(static_url) && holds_variables(static_url, variables) && return [static_url]
         end
     end
     error("No geoChunked, timeChunked or static Zarr holding $variables found for '$dataset_id'")
 end
 
-function zarr_url(dataset_id::String, variables=String[])
-    haskey(KNOWN_ZARR_URLS, dataset_id) && return KNOWN_ZARR_URLS[dataset_id]
+# The stores holding `dataset_id`, geoChunked first: for time-varying datasets both layouts
+# of the same data (subset_via_zarr reads from the cheaper one), for static ones a single store.
+function zarr_urls(dataset_id::String, variables=String[])
+    haskey(KNOWN_ZARR_URLS, dataset_id) &&
+        return [KNOWN_ZARR_URLS[dataset_id], KNOWN_TIME_CHUNKED_ZARR_URLS[dataset_id]]
     return discover_zarr_url(dataset_id, variables)
 end
+
+zarr_url(dataset_id::String, variables=String[]) = first(zarr_urls(dataset_id, variables))
 
 # ─── Zarr metadata ─────────────────────────────────────────────────────────────
 
@@ -562,6 +592,67 @@ function write_nc(path, data, variable_list,
     end
 end
 
+# ─── Choosing a layout ─────────────────────────────────────────────────────────
+
+# The request in the store at `url`: its coordinates and the indices they select, 1-based for
+# longitude, latitude and depth and 0-based for time, as fetch_4d and fetch_3d take them.
+function select_indices(url, token; minimum_longitude, maximum_longitude, minimum_latitude, maximum_latitude,
+                        minimum_depth, maximum_depth, start_datetime, end_datetime, method)
+    zmeta      = load_zmeta(url)
+    longitudes = load_coordinate(url, zmeta, "longitude", token)
+    latitudes  = load_coordinate(url, zmeta, "latitude",  token)
+    elev_key   = haskey(zmeta["metadata"], "elevation/.zarray") ? "elevation" : "depth"
+    depths     = load_coordinate(url, zmeta, elev_key, token)
+
+    longitude_indices = coordinate_range(longitudes, minimum_longitude, maximum_longitude, method)
+    latitude_indices  = coordinate_range(latitudes,  minimum_latitude,  maximum_latitude,  method)
+    depth_indices     = depth_range(depths,          minimum_depth,     maximum_depth,     method)
+
+    isempty(longitude_indices) && error("No longitudes in [$minimum_longitude, $maximum_longitude]")
+    isempty(latitude_indices)  && error("No latitudes in [$minimum_latitude, $maximum_latitude]")
+    isempty(depth_indices)     && error("No depths in [$minimum_depth, $maximum_depth]")
+
+    time_indices, output_time_values = if isnothing(start_datetime)
+        ([0], [0.0])
+    else
+        time_values = load_coordinate(url, zmeta, "time", nothing)
+        indices = time_range(time_values, DateTime(start_datetime), DateTime(end_datetime))
+        isempty(indices) && error("No time steps in [$start_datetime, $end_datetime]")
+        (indices, time_values[indices .+ 1])
+    end
+
+    return (; url, zmeta, longitudes, latitudes, depths, longitude_indices, latitude_indices, depth_indices,
+              time_indices, output_time_values)
+end
+
+# Bytes of (decompressed) chunks that fetch_4d or fetch_3d request for one variable: a chunk for each
+# time step, depth level and horizontal tile, so a chunk holding several requested steps or levels
+# counts once for each of them, as it is fetched.
+function chunk_bytes(meta::ZarrArrayMeta, Ntime, Ndepth, latitude_indices, longitude_indices)
+    chunk_lat, chunk_lon = meta.chunks[3], meta.chunks[4]
+    Nlat_chunks = div(last(latitude_indices)  - 1, chunk_lat) - div(first(latitude_indices)  - 1, chunk_lat) + 1
+    Nlon_chunks = div(last(longitude_indices) - 1, chunk_lon) - div(first(longitude_indices) - 1, chunk_lon) + 1
+    Nplanes     = meta.ndim == 4 ? Ntime * Ndepth : meta.ndim == 3 ? Ntime : 1
+    itemsize    = parse(Int, meta.dtype[3:end])
+    return Nplanes * Nlat_chunks * Nlon_chunks * prod(meta.chunks) * itemsize
+end
+
+# Bytes of chunks the request in `store` (from select_indices) reads for `variables`; Inf if the store
+# lacks one of them.
+function request_bytes(store, variables)
+    total = 0.0
+    for varname in variables
+        haskey(store.zmeta["metadata"], varname * "/.zarray") || return Inf
+        meta = parse_array_meta(store.zmeta, varname)
+        total += chunk_bytes(meta, length(store.time_indices), length(store.depth_indices),
+                             store.latitude_indices, store.longitude_indices)
+    end
+    return total
+end
+
+layout_name(url) = contains(url, "timeChunked") ? "timeChunked" : contains(url, "geoChunked") ? "geoChunked" : basename(url)
+format_bytes(b) = isinf(b) ? "n/a" : b ≥ 1e9 ? "$(round(b / 1e9, digits=1)) GB" : "$(round(b / 1e6, digits=1)) MB"
+
 # ─── Pure-Julia download ───────────────────────────────────────────────────────
 
 function subset_via_zarr(;
@@ -602,40 +693,23 @@ function subset_via_zarr(;
     isnothing(start_datetime) || @info "  $start_datetime → $end_datetime"
 
     token = get_token(username, password)
-    url   = zarr_url(dataset_id, variable_list)
-    @info "  zarr=$url"
 
-    zmeta = load_zmeta(url)
-
+    # The request in each layout of the dataset, and the one needing the fewest bytes of chunks
     @info "  Loading coordinates..."
-    longitudes = load_coordinate(url, zmeta, "longitude", token)
-    latitudes  = load_coordinate(url, zmeta, "latitude",  token)
-    elev_key   = haskey(zmeta["metadata"], "elevation/.zarray") ? "elevation" : "depth"
-    depths     = load_coordinate(url, zmeta, elev_key, token)
+    stores = [select_indices(url, token; minimum_longitude, maximum_longitude, minimum_latitude, maximum_latitude,
+                             minimum_depth, maximum_depth, start_datetime, end_datetime,
+                             method = coordinates_selection_method)
+              for url in zarr_urls(dataset_id, variable_list)]
+    bytes  = [request_bytes(store, variable_list) for store in stores]
+    store  = stores[argmin(bytes)]
+    (; url, zmeta, longitudes, latitudes, depths, longitude_indices, latitude_indices, depth_indices,
+       time_indices, output_time_values) = store
 
-    method = coordinates_selection_method
-    longitude_indices = coordinate_range(longitudes, minimum_longitude, maximum_longitude, method)
-    latitude_indices  = coordinate_range(latitudes,  minimum_latitude,  maximum_latitude,  method)
-    depth_indices     = depth_range(depths,          minimum_depth,     maximum_depth,     method)
-
-    isempty(longitude_indices) && error("No longitudes in [$minimum_longitude, $maximum_longitude]")
-    isempty(latitude_indices)  && error("No latitudes in [$minimum_latitude, $maximum_latitude]")
-    isempty(depth_indices)     && error("No depths in [$minimum_depth, $maximum_depth]")
-
+    @info "  zarr=$url"
+    length(stores) > 1 && @info "  chunks to read: " *
+        join(("$(layout_name(s.url)) $(format_bytes(b))" for (s, b) in zip(stores, bytes)), ", ")
     @info "  $(length(longitude_indices)) lon × $(length(latitude_indices)) lat × $(length(depth_indices)) depth"
-
-    time_indices, output_time_values = if isnothing(start_datetime)
-        ([0], [0.0])
-    else
-        @info "  Loading time axis..."
-        time_values = load_coordinate(url, zmeta, "time", nothing)
-        t0 = DateTime(start_datetime)
-        t1 = DateTime(end_datetime)
-        indices = time_range(time_values, t0, t1)
-        isempty(indices) && error("No time steps in [$start_datetime, $end_datetime]")
-        @info "  $(length(indices)) time step(s)"
-        (indices, time_values[indices .+ 1])
-    end
+    isnothing(start_datetime) || @info "  $(length(time_indices)) time step(s)"
 
     data = Dict{String,Array{Float32}}()
     for varname in variable_list
